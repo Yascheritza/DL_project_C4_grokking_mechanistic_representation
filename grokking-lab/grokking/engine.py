@@ -1,0 +1,276 @@
+"""One update = one step. All reported metrics refer to the indicated weights."""
+
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+from typing import Callable
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from . import tasks
+from .model import SkipLookup, Transformer, capture
+from .randomness import isolated, stream
+from .tasks import Batch
+
+
+def choose_device(name: str = "auto") -> torch.device:
+    """Prefer CUDA, then MPS. An explicit device is never silently replaced."""
+    if name == "auto":
+        name = (
+            "cuda"
+            if torch.cuda.is_available()
+            else ("mps" if torch.backends.mps.is_available() else "cpu")
+        )
+    return torch.device(name)
+
+
+@dataclass
+class Data:
+    train: Batch | None
+    test: Batch
+    sample: Callable | None = None
+    batch_size: int | None = None
+
+    def batch(self, step: int, random_state: int) -> Batch:
+        """Index the stream or shuffled epochs by step for deterministic restarts."""
+        if self.train is None:
+            return self.sample(
+                self.batch_size, torch.Generator().manual_seed(stream(random_state, "stream", step))
+            )
+        n = len(self.train.tokens)
+        if not self.batch_size or self.batch_size >= n:
+            return self.train
+        epoch, i = divmod(step, (n + self.batch_size - 1) // self.batch_size)
+        order = torch.randperm(
+            n, generator=torch.Generator().manual_seed(stream(random_state, "shuffle", epoch))
+        )
+        return self.train.select(order[i * self.batch_size : (i + 1) * self.batch_size])
+
+
+def make_data(
+    task: str,
+    params: dict,
+    random_state: int,
+    size: int | None,
+    batch_size: int | None,
+    test_size: int,
+) -> Data:
+    """size=None means fresh examples on each update for sequence tasks."""
+    if task == "modular":
+        grid, mask = tasks.modular(random_state=random_state, **params)
+        return Data(grid.select(mask), grid.select(~mask), batch_size=batch_size)
+    sample = partial(
+        {"digits": tasks.digits, "skip": tasks.skip, "induction": tasks.induction}[task], **params
+    )
+    test = sample(test_size, torch.Generator().manual_seed(stream(random_state, "test")))
+    train = (
+        None
+        if size is None
+        else sample(size, torch.Generator().manual_seed(stream(random_state, "train")))
+    )
+    return Data(train, test, sample, batch_size or size)
+
+
+def predictions(
+    model: nn.Module, batch: Batch, high_precision: bool = True
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return supervised logits, labels and unreduced CE in row-major order."""
+    device = next(model.parameters()).device
+    logits = model(batch.tokens.to(device))
+    y = batch.targets
+    if y.ndim == 1:
+        if logits.ndim == 3:
+            logits = logits[:, -1]
+    else:
+        valid = y != -100
+        logits, y = logits[valid.to(device)], y[valid]
+    if high_precision:
+        # MPS cannot represent doubles. Copy only supervised logits; autograd stays connected.
+        logits = (logits.cpu() if device.type == "mps" else logits).double()
+    y = y.to(logits.device)
+    return logits, y, F.cross_entropy(logits, y, reduction="none")
+
+
+def grouped(values: Tensor, labels: Tensor, classes: int) -> list:
+    """Missing classes are gaps, not zeros."""
+    values, labels = values.detach().cpu(), labels.cpu()
+    return [
+        float(values[labels == i].mean()) if (labels == i).any() else None for i in range(classes)
+    ]
+
+
+def evaluate(model: nn.Module, batch: Batch, config: dict, metrics: dict, chunk: int = 512) -> dict:
+    """Aggregate over supervised positions, even for an incomplete final chunk."""
+    with torch.no_grad():
+        parts = [
+            predictions(model, batch.select(slice(i, i + chunk)), config["high_precision"])
+            for i in range(0, len(batch.tokens), chunk)
+        ]
+        z, y, loss = (torch.cat(items).cpu() for items in zip(*parts))
+        row = dict(loss=loss.mean().item(), acc=(z.argmax(-1) == y).float().mean().item())
+        if config["task"] == "digits":
+            row["digit_loss"] = loss.reshape(len(batch.tokens), -1).mean(0).tolist()
+        if config["task"] == "skip":
+            row["class_loss"] = grouped(loss, y, z.size(-1))
+            if config["size"] is not None:
+                row["example_loss"] = loss.tolist()
+        for name, fn in metrics.items():
+            if name in row:
+                raise ValueError(f"Duplicate metric {name}")
+            row[name] = float(fn(z, y))
+        return row
+
+
+@dataclass
+class Run:
+    """Live model, portable history and optional optimizer state."""
+
+    config: dict
+    model: nn.Module
+    step: int = 0
+    history: list[dict] = field(default_factory=list)
+    optimizer: dict | None = None
+    figures: dict = field(default_factory=dict)
+    analysis: dict | None = None
+
+    def save(self, path: str | Path, *, weights_only: bool = False) -> None:
+        """Save weights + config. Full saves also include history and AdamW state."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(config=self.config, model=self.model.state_dict(), step=self.step)
+        if not weights_only:
+            payload.update(history=self.history, optimizer=self.optimizer)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(payload, tmp)
+        tmp.replace(path)
+
+
+def load(path: str | Path, device: str = "auto", *, model_factory: Callable | None = None) -> Run:
+    """Restore a run for inference or continuation. Custom models need their factory."""
+    d = torch.load(path, map_location="cpu", weights_only=True)
+    c = d["config"]
+    if c["model_type"] == "custom" and model_factory is None:
+        raise ValueError("Pass the original model_factory when loading a custom architecture")
+    make = model_factory or {"transformer": Transformer, "lookup": SkipLookup}[c["model_type"]]
+    with isolated(stream(c["random_state"], "model"), torch.device("cpu")):
+        model = make(**c["network"])
+    model.load_state_dict(d["model"])
+    return Run(
+        c,
+        model.to(choose_device(device)).eval(),
+        d["step"],
+        d.get("history", []),
+        d.get("optimizer"),
+    )
+
+
+def fit(
+    run: Run,
+    data: Data,
+    steps: int,
+    *,
+    every: int = 1,
+    plot: bool = True,
+    output: str | Path | None = None,
+    checkpoint_every: int | None = None,
+    metrics: dict | None = None,
+    callback: Callable | None = None,
+    stop_loss: float | None = None,
+) -> Run:
+    """Train in place. callback(run,row) runs after evaluation, including step zero."""
+    from .plots import training
+
+    if (
+        steps < 0
+        or every < 1
+        or (checkpoint_every is not None and (checkpoint_every < 1 or output is None))
+    ):
+        raise ValueError("Check steps, every and checkpoint_every; checkpoints need output")
+    c, model = run.config, run.model
+    if c.get("inference_only"):
+        raise ValueError("Legacy snapshots support analysis only")
+    run.analysis, run.figures = None, {}
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=c["lr"], weight_decay=c["weight_decay"], betas=(0.9, c["beta2"])
+    )
+    if run.optimizer is not None:
+        opt.load_state_dict(run.optimizer)
+    elif run.step:
+        raise ValueError("This snapshot is for analysis. Resume from a full run.")
+    device = next(model.parameters()).device
+    if output and checkpoint_every:
+        folder = Path(output)
+        if run.step == 0 and any(folder.glob("step_*.pt")):
+            raise FileExistsError("Use a new folder for a new checkpoint sequence")
+        if any(int(f.stem.split("_")[-1]) > run.step for f in folder.glob("step_*.pt")):
+            raise FileExistsError("Later snapshots exist; resume to a new folder")
+    final = run.step + steps
+    hook = "blocks.0.attn.hook_attn"
+    trace = c["task"] == "skip" and isinstance(model, Transformer)
+    while True:
+        with isolated(stream(c["random_state"], "stream", run.step), device):
+            batch = data.batch(run.step, c["random_state"])
+        report = run.step % every == 0 or run.step == final or not run.history
+        model.eval()
+        run.optimizer = opt.state_dict()
+        if report and (not run.history or run.history[-1]["step"] != run.step):
+            with isolated(stream(c["random_state"], "metrics", run.step), device):
+                row = {"step": run.step}
+                for split, b in [("train", batch), ("test", data.test)]:
+                    scores = evaluate(model, b, c, metrics or {})
+                    row.update({f"{split}_{k}": v for k, v in scores.items()})
+            run.history.append(row)
+            if callback:
+                with isolated(stream(c["random_state"], "callback", run.step), device):
+                    callback(run, row)
+        finished = run.step == final or (
+            report and stop_loss is not None and run.history[-1]["test_loss"] < stop_loss
+        )
+        if checkpoint_every and (run.step % checkpoint_every == 0 or finished):
+            run.save(Path(output) / f"step_{run.step:08}.pt", weights_only=True)
+            # Keep a rolling full checkpoint without repeating history in every snapshot.
+            run.save(Path(output) / "run.pt")
+        if finished:
+            break
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        with isolated(stream(c["random_state"], "update", run.step), device):
+            with capture(
+                model, hook, gradients=True
+            ) if trace and report else nullcontext() as cache:
+                _, y, loss = predictions(model, batch, c["high_precision"])
+                loss.mean().backward()
+                if cache is not None:
+                    g = cache[hook + "_grad"][:, 0, -1].cpu()
+                    marked = g[torch.arange(len(g)), batch.tokens.argmax(1)]
+                    run.history[-1]["attention_grad"] = grouped(marked, y, c["params"]["classes"])
+        warmup = c["warmup"]
+        opt.param_groups[0]["lr"] = c["lr"] * (min((run.step + 1) / warmup, 1) if warmup else 1)
+        opt.step()
+        run.step += 1
+    if output and not checkpoint_every:
+        run.save(Path(output) / "run.pt")
+    if plot:
+        run.figures = training(run.history)
+    return run
+
+
+def resume(
+    path: str | Path,
+    steps: int,
+    *,
+    device: str = "auto",
+    model_factory: Callable | None = None,
+    data: Data | None = None,
+    **options,
+) -> Run:
+    """Continue for additional updates. Supply custom data and callbacks again."""
+    run = load(path, device, model_factory=model_factory)
+    if run.optimizer is None:
+        raise ValueError("Resume requires run.pt with optimizer state")
+    if run.config.get("custom_data") and data is None:
+        raise ValueError("Supply the original custom data to resume")
+    return fit(run, data or make_data(**run.config["data"]), steps, **options)
