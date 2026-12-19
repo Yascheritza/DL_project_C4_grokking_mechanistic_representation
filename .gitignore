@@ -3,3 +3,5 @@ runs/
 .ipynb_checkpoints/
 __pycache__/
 .ruff_cache/
+large_files/
+.DS_Store
