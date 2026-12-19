@@ -164,8 +164,13 @@ def facets(values, name: str, show: bool) -> go.Figure:
 
 def snapshot(d: dict, *, show: bool = True, frequency: int | None = None) -> dict:
     """Figures 3–5 and 8. Choose a populated neuron cluster when 14 is absent."""
+    if "fourier_embedding" not in d:
+        coeffs = d["cos_coeffs"]
+        return {"cos_coeffs": lines({"cos": coeffs.tolist()}, "Logit Fourier coefficients",
+                                    x=np.arange(1, len(coeffs) + 1), xlabel="Frequency k", show=show)}
     figs = {}
     p = len(d["fourier_embedding"])
+    prefix = "" if d.get("direct_readout", True) else "Direct residual path · "
     labels = ["DC"] + [f"{'cos' if i%2 else 'sin'} {(i+1)//2}" for i in range(1, p)]
     for name, value in [
         ("Embedding", d["fourier_embedding"]),
@@ -177,7 +182,7 @@ def snapshot(d: dict, *, show: bool = True, frequency: int | None = None) -> dic
                 heights = np.asarray(value)[offset::2]
                 bars.add_bar(name=label, x=np.arange(1, len(heights) + 1), y=heights)
             bars.update_xaxes(title="Frequency k")
-            figs[name] = style(bars, name, show)
+            figs[name] = style(bars, name if name == "Embedding" else prefix + name, show)
     if "attention" not in d:
         return figs
     figs["heads"] = facets(
@@ -198,8 +203,14 @@ def snapshot(d: dict, *, show: bool = True, frequency: int | None = None) -> dic
     ids = np.where(freq == frequency)[0]
     if len(ids):
         figs["cluster"] = heatmap(
-            d["fourier_readout"][:, ids], f"Readout · k={frequency}", x=ids, y=labels, show=show
+            d["fourier_readout"][:, ids], f"{prefix}Readout · k={frequency}", x=ids, y=labels, show=show
         )
+    if "score_spectrum" in d:
+        figs["qk"] = heatmap(
+            d["score_spectrum"], "Attention score to a · Fourier spectrum by head",
+            x=labels, y=labels, show=show,
+        )
+        return figs
     figs["qk"] = lines(
         {f"head {i}": np.asarray(row) for i, row in enumerate(d["fourier_attention"])},
         "QK weights in Fourier basis",

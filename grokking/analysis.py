@@ -1,15 +1,15 @@
 """Real orthonormal Fourier analysis of modular addition. All projections use CPU doubles."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .engine import Run, load
-from .model import capture
+from .engine import Run, check_run, evaluating, load
+from .model import Transformer, capture
 from .tasks import modular
 
 
@@ -137,6 +137,44 @@ def projections(
     return result
 
 
+@contextmanager
+def ablate(run: Run, layer: int, component: str = "block", *, head: int | None = None):
+    """Temporarily bypass a block or zero an attention, head or MLP contribution."""
+    model = run.model
+    if not isinstance(model, Transformer) or not -len(model.blocks) <= layer < len(model.blocks):
+        raise ValueError("Select an existing Transformer layer")
+    block = model.blocks[layer]
+    if component != "head" and head is not None:
+        raise ValueError("Only component='head' accepts a head index")
+    if component == "block":
+        target = block
+    elif component == "attention":
+        target = block.hook_attn_out
+    elif component == "mlp" and block.mlp is not None:
+        target = block.hook_mlp_out
+    elif component == "head":
+        if head is None or not 0 <= head < block.attn.W_Q.shape[0]:
+            raise ValueError("Select an existing attention head")
+        target = block.attn.hook_z
+    else:
+        raise ValueError("Choose block, attention, head or an existing mlp")
+
+    def intervene(module, inputs, output):
+        if component == "block":
+            return inputs[0]
+        if component == "head":
+            result = output.clone()
+            result[:, head] = 0
+            return result
+        return torch.zeros_like(output)
+
+    handle = target.register_forward_hook(intervene)
+    try:
+        yield run
+    finally:
+        handle.remove()
+
+
 @torch.no_grad()
 def analyze_run(
     run: Run,
@@ -147,39 +185,48 @@ def analyze_run(
     details: bool = True,
     all_frequencies: bool = True,
     chunk: int = 512,
+    layer: int = -1,
 ) -> dict:
-    """Analyze the entire addition grid in chunks. Never modify model weights."""
+    """Cluster neurons in one block (last by default), always project final logits."""
     c, m = run.config, run.model
     if c.get("custom_data"):
         raise ValueError("Custom datasets need an explicit grid for projections()")
     if c["task"] != "modular" or c["params"]["operation"] != "add":
         raise ValueError("These projections assume addition modulo p")
-    if details and (len(m.blocks) != 1 or not isinstance(m.blocks[0].ln1, torch.nn.Identity)):
-        raise ValueError(
-            "Direct weight maps assume one block without layer norm. Use details=False for logit metrics."
-        )
+    transformer = isinstance(m, Transformer)
+    if not transformer and (details or keys is None):
+        raise ValueError("Custom models require details=False and explicit frequency keys")
+    if transformer:
+        if not -len(m.blocks) <= layer < len(m.blocks):
+            raise ValueError("Invalid Transformer layer index")
+        layer %= len(m.blocks)
+        block = m.blocks[layer]
     grid, train = modular(**c["params"], random_state=c["random_state"])
     p = c["params"]["p"]
     b = basis(p)
-    block = m.blocks[0]
-    names = ["blocks.0.mlp.hook_post", "blocks.0.mlp.hook_pre", "blocks.0.attn.hook_attn"]
+    device = next(m.parameters()).device
+    names = [f"blocks.{layer}.{suffix}" for suffix in (
+        "mlp.hook_post", "mlp.hook_pre", "attn.hook_attn", "attn.hook_attn_pre"
+    )]
     need_acts = details or keys is None
     if need_acts and block.mlp is None:
         raise ValueError("Automatic clustering requires an MLP")
-    zs, post, pre, attn = [], [], [], []
-    was_training = m.training
-    m.eval()
-    try:
+    zs, post, pre, attn, scores_a = [], [], [], [], []
+    with evaluating(m):
         with capture(m, *names) if need_acts else nullcontext() as cache:
             for tokens in grid.tokens.split(chunk):
-                zs.append(m(tokens.to(m.embed.W_E.device))[:, -1, :p].cpu())
+                logits = m(tokens.to(device))
+                if logits.ndim == 3:
+                    logits = logits[:, -1]
+                if logits.ndim != 2 or logits.shape[1] < p:
+                    raise ValueError("Expected [batch, classes] or [batch, tokens, classes] with at least p classes")
+                zs.append(logits[:, :p].cpu())
                 if need_acts:
                     post.append(cache[names[0]][:, -1].cpu().clone())
                     if details:
                         pre.append(cache[names[1]][:, -1].cpu().clone())
                         attn.append(cache[names[2]][:, :, -1, :].cpu().clone())
-    finally:
-        m.train(was_training)
+                        scores_a.append(cache[names[3]][:, :, -1, 0].cpu().clone())
     z = torch.cat(zs).double()
     out = {}
     if need_acts:
@@ -196,19 +243,18 @@ def analyze_run(
             )
     out.update(projections(z, train, keys, all_frequencies=all_frequencies))
     params = {name: float(w.cpu().double().square().sum()) for name, w in m.named_parameters()}
-    e = m.embed.W_E[:, :p].cpu().double()
     out.update(
         step=run.step,
         sum_sq_weights=params,
         total_weights=sum(params.values()),
-        fourier_embedding=(e @ b.T).norm(dim=0),
     )
+    if transformer:
+        out["layer"] = layer
+        e = m.embed.W_E[:, :p].cpu().double()
+        out["fourier_embedding"] = (e @ b.T).norm(dim=0)
     if details:
         a = block.attn
-        resid = (m.embed.W_E[:, -1] + m.pos_embed.W_pos[2]).cpu().double()
         weights = m.unembed.W_U[:, :p].T @ block.mlp.W_out
-        qk = torch.einsum("d,hfd,hfm,mv->hv", resid, a.W_Q.cpu().double(), a.W_K.cpu().double(), e)
-        o = a.W_O.reshape(a.W_O.size(0), *a.W_V.shape[:2]).permute(1, 0, 2)
         out.update(
             logits=z,
             train_mask=train,
@@ -217,10 +263,17 @@ def analyze_run(
             fourier_logits=fft2d(z, b).norm(dim=1).reshape(p, p),
             W_L=weights.cpu(),
             fourier_readout=b @ weights.cpu().double(),
-            W_attn=qk,
-            fourier_attention=qk @ b.T,
-            W_neur=(block.mlp.W_in @ o @ a.W_V @ m.embed.W_E[:, :p]).cpu(),
+            direct_readout=layer == len(m.blocks) - 1,
         )
+        if layer == 0 and isinstance(block.ln1, torch.nn.Identity):
+            resid = (m.embed.W_E[:, -1] + m.pos_embed.W_pos[2]).cpu().double()
+            qk = torch.einsum("d,hfd,hfm,mv->hv", resid, a.W_Q.cpu().double(), a.W_K.cpu().double(), e)
+            o = a.W_O.reshape(a.W_O.size(0), *a.W_V.shape[:2]).permute(1, 0, 2)
+            out.update(W_attn=qk, fourier_attention=qk @ b.T,
+                       W_neur=(block.mlp.W_in @ o @ a.W_V @ m.embed.W_E[:, :p]).cpu())
+        else:
+            # Contextual keys and queries depend on both operands.
+            out["score_spectrum"] = fft2d(torch.cat(scores_a), b).reshape(p, p, -1).permute(2, 0, 1)
     if plot:
         from .plots import snapshot
 
@@ -229,12 +282,13 @@ def analyze_run(
 
 
 def trajectory(
-    runs: Iterable[Run], keys: Iterable[int], *, plot: bool = True, all_frequencies: bool = True
+    runs: Iterable[Run], keys: Iterable[int], *, plot: bool = True, all_frequencies: bool = True,
+    layer: int = -1,
 ) -> list[dict]:
     """Use one fixed set of frequencies, one model pass per checkpoint."""
     keys = list(keys)
     rows = [
-        analyze_run(r, keys, details=False, plot=False, all_frequencies=all_frequencies)
+        analyze_run(r, keys, layer=layer, details=False, plot=False, all_frequencies=all_frequencies)
         for r in runs
     ]
     if plot:
@@ -249,6 +303,8 @@ def checkpoints(
     *,
     device: str = "auto",
     keys=None,
+    model_factory: Callable | None = None,
+    layer: int = -1,
     plot: bool = True,
     all_frequencies: bool = True,
 ) -> list[dict]:
@@ -256,11 +312,18 @@ def checkpoints(
     files = sorted(Path(folder).glob("step_*.pt"))
     if not files:
         raise FileNotFoundError("No step_*.pt snapshots")
-    last = load(files[-1], device)
+    last = load(files[-1], device, model_factory=model_factory)
+
+    def checked_runs():
+        for path in files:
+            run = last if path == files[-1] else load(path, device, model_factory=model_factory)
+            check_run(last, run.run_id, run.config)
+            yield run
+
     if keys is None:
-        keys = analyze_run(last, plot=False, details=False, all_frequencies=False)["key_freqs"]
+        keys = analyze_run(last, layer=layer, plot=False, details=False, all_frequencies=False)["key_freqs"]
     return trajectory(
-        (load(f, device) for f in files), keys, plot=plot, all_frequencies=all_frequencies
+        checked_runs(), keys, plot=plot, all_frequencies=all_frequencies, layer=layer
     )
 
 

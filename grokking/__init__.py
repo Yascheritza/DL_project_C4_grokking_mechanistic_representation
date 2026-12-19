@@ -1,6 +1,7 @@
 """Portable training and interpretability experiments."""
 
 from .analysis import (
+    ablate,
     analyze_run,
     basis,
     checkpoints,
@@ -16,6 +17,7 @@ from .model import SkipLookup, Transformer, capture
 from .plots import compare, export, progress, snapshot, training
 
 __all__ = [
+    "ablate",
     "modular",
     "addition",
     "skip_trigram",

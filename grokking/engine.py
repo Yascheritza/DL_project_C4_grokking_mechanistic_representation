@@ -1,11 +1,13 @@
 """One update = one step. All reported metrics refer to the indicated weights."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -102,9 +104,22 @@ def grouped(values: Tensor, labels: Tensor, classes: int) -> list:
     ]
 
 
+@contextmanager
+def evaluating(model: nn.Module):
+    """Disable training temporarily, preserving individually frozen submodules."""
+    modes = [(module, module.training) for module in model.modules()]
+    try:
+        model.eval()
+        with torch.no_grad():
+            yield
+    finally:
+        for module, training in modes:
+            module.training = training
+
+
 def evaluate(model: nn.Module, batch: Batch, config: dict, metrics: dict, chunk: int = 512) -> dict:
     """Aggregate over supervised positions, even for an incomplete final chunk."""
-    with torch.no_grad():
+    with evaluating(model):
         parts = [
             predictions(model, batch.select(slice(i, i + chunk)), config["high_precision"])
             for i in range(0, len(batch.tokens), chunk)
@@ -124,6 +139,17 @@ def evaluate(model: nn.Module, batch: Batch, config: dict, metrics: dict, chunk:
         return row
 
 
+def _portable(value):
+    """Keep scalar hyperparameters readable by torch.load(weights_only=True)."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {key: _portable(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(_portable(item) for item in value)
+    return value
+
+
 @dataclass
 class Run:
     """Live model, portable history and optional optimizer state."""
@@ -135,14 +161,18 @@ class Run:
     optimizer: dict | None = None
     figures: dict = field(default_factory=dict)
     analysis: dict | None = None
+    run_id: str | None = field(default_factory=lambda: uuid4().hex)
 
     def save(self, path: str | Path, *, weights_only: bool = False) -> None:
         """Save weights + config. Full saves also include history and AdamW state."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = dict(config=self.config, model=self.model.state_dict(), step=self.step)
+        payload = dict(
+            config=_portable(self.config), model=self.model.state_dict(),
+            step=self.step, run_id=self.run_id,
+        )
         if not weights_only:
-            payload.update(history=self.history, optimizer=self.optimizer)
+            payload.update(history=_portable(self.history), optimizer=_portable(self.optimizer))
         tmp = path.with_suffix(path.suffix + ".tmp")
         torch.save(payload, tmp)
         tmp.replace(path)
@@ -164,7 +194,28 @@ def load(path: str | Path, device: str = "auto", *, model_factory: Callable | No
         d["step"],
         d.get("history", []),
         d.get("optimizer"),
+        run_id=d.get("run_id"),
     )
+
+
+def check_run(run: Run, run_id: str | None, config: dict) -> None:
+    """Old archives lack IDs, so only their configuration can be compared."""
+    if run.run_id != run_id or run.config != config:
+        raise ValueError("Checkpoints belong to different runs. Use a separate output folder.")
+
+
+def _check_output(run: Run, folder: Path) -> None:
+    """Allow continuation only from the latest full save of this run."""
+    latest = folder / "run.pt"
+    snapshots = list(folder.glob("step_*.pt"))
+    if not snapshots and not latest.exists():
+        return
+    if run.step == 0 or run.run_id is None or not latest.is_file():
+        raise FileExistsError("Use a new folder for a new checkpoint sequence")
+    saved = torch.load(latest, weights_only=True, map_location="cpu")
+    check_run(run, saved.get("run_id"), saved["config"])
+    if saved["step"] > run.step or any(int(f.stem.split("_")[-1]) > run.step for f in snapshots):
+        raise FileExistsError("Later snapshots exist; resume to a new folder")
 
 
 def fit(
@@ -192,6 +243,10 @@ def fit(
     c, model = run.config, run.model
     if c.get("inference_only"):
         raise ValueError("Legacy snapshots support analysis only")
+    if output is not None:
+        _check_output(run, Path(output))
+        if run.run_id is None:
+            run.run_id = uuid4().hex
     run.analysis, run.figures = None, {}
     opt = torch.optim.AdamW(
         model.parameters(), lr=c["lr"], weight_decay=c["weight_decay"], betas=(0.9, c["beta2"])
@@ -201,12 +256,6 @@ def fit(
     elif run.step:
         raise ValueError("This snapshot is for analysis. Resume from a full run.")
     device = next(model.parameters()).device
-    if output and checkpoint_every:
-        folder = Path(output)
-        if run.step == 0 and any(folder.glob("step_*.pt")):
-            raise FileExistsError("Use a new folder for a new checkpoint sequence")
-        if any(int(f.stem.split("_")[-1]) > run.step for f in folder.glob("step_*.pt")):
-            raise FileExistsError("Later snapshots exist; resume to a new folder")
     final = run.step + steps
     hook = "blocks.0.attn.hook_attn"
     trace = c["task"] == "skip" and isinstance(model, Transformer)

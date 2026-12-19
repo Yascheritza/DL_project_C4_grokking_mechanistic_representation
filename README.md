@@ -50,7 +50,24 @@ g.compare({"первые 100": r, "продолжение": r2}, metric="test_ac
 
 ## Анализ и данные
 
-- g.analyze_run(r) — анализ модульного сложения на всей сетке. Ключевые частоты можно задать keys=[...]. Анализ с details=True использует однослойную модель с MLP без LayerNorm. Для других глубин используйте details=False и явные keys для attention-only. Нелинейные задачи требуют собственного базиса целевой функции.
+### Два слоя и абляции
+
+```python
+run = g.modular(p=17, width=32, layers=2, steps=60, analyze=True, plot=False)
+keys = run.analysis["key_freqs"]
+first = g.analyze_run(run, layer=0, keys=keys, plot=False)
+with g.ablate(run, layer=1, component="head", head=0):
+    changed = g.analyze_run(run, keys=keys, details=False, plot=False)
+print(changed["test_loss"] - run.analysis["test_loss"])
+```
+
+По умолчанию один блок. Параметр `layers` задаёт общее число блоков. В `g.modular` слой для анализа задаёт `analysis_layer`, в `g.analyze_run` и `g.checkpoints` — `layer`. Индекс 0 означает первый блок, −1 — последний (по умолчанию). Слой определяет выбор активаций и автоматический поиск частот. Restricted и Excluded 2D/3D всегда вычисляются по выходным логитам. Для модели без MLP укажите `details=False` и явные `keys`.
+
+`g.ablate` временно пропускает блок целиком (`block`) или обнуляет вклад `attention`, `mlp` либо одной головы (`head`). При выходе из контекста вмешательство снимается. Для сопоставимости зафиксируйте частоты исходной модели. Пример для обоих блоков есть в разделе 3.1 ноутбука.
+
+Для промежуточного MLP карта `W_L` показывает только прямой путь через остаточные связи. Для первого блока без LayerNorm доступны `W_attn` и `W_neur`. В последующих блоках или с LayerNorm график QK показывает двумерный спектр фактических оценок внимания от знака равенства к первому операнду до softmax (`score_spectrum`).
+
+### Сохранённые результаты
 - g.checkpoints(folder) фиксирует частоты последней модели для всей траектории. g.paper(path) читает исходный full_run_data.pth. В g.snapshots для старого final.pth без конфигурации явно задайте operation, fraction, random_state. Старые веса доступны для анализа, продолжение поддержано для новых полных сохранений.
 - reference/progress.pt содержит все 400 точек, индивидуальные исключения 56 частот и сводку опорной модели из large_files/full_run_data.pth. reference/snapshot.pt хранит только данные для визуализации опорной модели, включая первые четыре нейрона. reference/sequences.pt содержит прореженные ряды saved_runs, около 1200–2400 точек на кривую, с исходными координатами. Читайте через g.load_analysis. Для полных рядов используйте g.saved_curves или grokking.legacy.read. Исходные веса в Git не входят.
 - В figures доступны Plotly-объекты; для тихого запуска задайте plot=False, для построения без показа — g.training(r.history, show=False). Функции plots.heatmap, scatter, animate_lines поддерживают кадры. Основные режимы анализа, сравнения и экспорта показаны в ноутбуке.

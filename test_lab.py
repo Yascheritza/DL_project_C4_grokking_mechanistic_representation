@@ -23,7 +23,75 @@ for fn, kwargs in [
     CASES.extend((fn, dict(kwargs, size=size, batch_size=4)) for size in (None, 9))
 
 
+class Classifier(torch.nn.Module):
+    """Non-transformer with stateful and stochastic layers."""
+
+    def __init__(self, vocab, outputs, **kwargs):
+        super().__init__()
+        self.embed = torch.nn.Embedding(vocab, outputs)
+        self.bn = torch.nn.BatchNorm1d(outputs)
+        self.dropout = torch.nn.Dropout()
+
+    def forward(self, tokens):
+        return self.dropout(self.bn(self.embed(tokens).mean(1)))
+
+
 class TestLab(unittest.TestCase):
+    def test_checkpoint_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a", Path(tmp) / "b"
+            for folder in (a, b):
+                g.modular(p=7, steps=2, output=folder, checkpoint_every=1, **SMALL)
+            for interval in (None, 1):
+                with self.assertRaises(ValueError):
+                    g.resume(b / "run.pt", 1, output=a, checkpoint_every=interval, plot=False, device="cpu")
+            g.resume(a / "run.pt", 1, output=a, checkpoint_every=1, plot=False, device="cpu")
+            self.assertEqual(len(g.checkpoints(a, device="cpu", plot=False)), 4)
+            g.load(b / "step_00000001.pt", "cpu").save(a / "step_00000001.pt", weights_only=True)
+            with self.assertRaises(ValueError):
+                g.checkpoints(a, device="cpu", plot=False)
+
+    def test_numpy_sweep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = g.sweep(
+                g.modular, "weight_decay", np.linspace(0, 1, 2),
+                p=7, steps=1, output=tmp, **SMALL,
+            )
+            for i, run in enumerate(runs.values()):
+                path = Path(tmp) / f"run_{i:03}/run.pt"
+                self.assert_same(run, g.load(path, "cpu"))
+                self.assertEqual(g.resume(path, 1, device="cpu", plot=False).step, 2)
+            path = Path(tmp) / "direct.pt"
+            direct = g.modular(p=7, weight_decay=np.float64(0.1), steps=1, **SMALL)
+            direct.save(path)
+            self.assert_same(direct, g.load(path, "cpu"))
+            seeds = g.sweep(g.modular, "random_state", np.arange(2), p=7, steps=1, **SMALL)
+            self.assertEqual([r.config["random_state"] for r in seeds.values()], [0, 1])
+
+    def test_evaluate_modes(self):
+        r = g.modular(p=7, model_factory=Classifier, steps=1, **SMALL)
+        m = r.model.train()
+        m.embed.eval()
+        batch = g.make_data(**r.config["data"]).test
+        before = m.bn.num_batches_tracked.item()
+        self.assertEqual(g.evaluate(m, batch, r.config, {}), g.evaluate(m, batch, r.config, {}))
+        with self.assertRaises(ZeroDivisionError):
+            g.evaluate(m, batch, r.config, {"bad": lambda z, y: 1 / 0})
+        self.assertEqual(m.bn.num_batches_tracked.item(), before)
+        self.assertTrue(m.training and m.dropout.training and m.bn.training)
+        self.assertFalse(m.embed.training)
+
+    def test_custom_projections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = g.modular(p=7, model_factory=Classifier, steps=1, output=tmp, checkpoint_every=1, **SMALL)
+            grid, mask = tasks.modular(random_state=17, **r.config["params"])
+            expected = projections(r.model(grid.tokens)[:, :7], mask, [1])
+            result = g.analyze_run(r, keys=[1], details=False, plot=False)
+            self.assertAlmostEqual(result["trig_loss"], expected["trig_loss"])
+            self.assertIn("cos_coeffs", g.snapshot(result, show=False))
+            rows = g.checkpoints(tmp, device="cpu", model_factory=Classifier, keys=[1], plot=False)
+            self.assertEqual(rows[-1]["trig_loss"], result["trig_loss"])
+
     def assert_same(self, a, b):
         self.assertEqual(a.history, b.history)
         for k, v in a.model.state_dict().items():

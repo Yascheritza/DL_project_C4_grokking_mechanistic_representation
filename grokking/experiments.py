@@ -2,6 +2,7 @@
 
 from typing import Callable
 
+import numpy as np
 import torch
 
 from .engine import Data, Run, choose_device, fit, make_data
@@ -103,6 +104,7 @@ def modular(
     weight_decay: float = 1.0,
     batch_size: int | None = None,
     analyze: bool = False,
+    analysis_layer: int = -1,
     **options,
 ) -> Run:
     """Train add, subtract, x2xyy2 or rand. Optionally analyze final addition weights."""
@@ -131,7 +133,7 @@ def modular(
 
         run.analysis = analyze_run(
             run,
-            details=layers == 1 and not options.get("norm", False),
+            layer=analysis_layer,
             plot=options.get("plot", True),
         )
     return run
@@ -273,6 +275,8 @@ def sweep(
 
     runs = {}
     for i, value in enumerate(values):
+        if isinstance(value, np.generic):
+            value = value.item()
         settings = {**options, parameter: value}
         if output is not None:
             settings["output"] = Path(output) / f"run_{i:03}"
