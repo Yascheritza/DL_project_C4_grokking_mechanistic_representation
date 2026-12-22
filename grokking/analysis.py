@@ -1,4 +1,4 @@
-"""Real orthonormal Fourier analysis of modular addition. All projections use CPU doubles."""
+"""Real orthonormal Fourier analysis of modular arithmetic. All projections use CPU doubles."""
 
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -8,7 +8,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .engine import Run, check_run, evaluating, load
+from .engine import Run, check_run, evaluating, initial_snapshot, load
 from .model import Transformer, capture
 from .tasks import modular
 
@@ -49,6 +49,15 @@ def top_terms(x: Tensor, k: int = 10) -> list[dict]:
     ]
 
 
+def frequency_power(energy: Tensor) -> Tensor:
+    """Sum each sine/cosine pair on the diagonal and axes, excluding DC."""
+    powers = []
+    for k in range(1, len(energy) // 2 + 1):
+        sl = slice(2 * k - 1, 2 * k + 1)
+        powers.append(energy[sl, sl].sum((0, 1)) + energy[0, sl].sum(0) + energy[sl, 0].sum(0))
+    return torch.stack(powers)
+
+
 def clusters(acts: Tensor, b: Tensor, threshold: float = 0.85) -> dict:
     """Fraction of centered energy in each frequency's linear and quadratic terms."""
     p = len(b)
@@ -56,12 +65,7 @@ def clusters(acts: Tensor, b: Tensor, threshold: float = 0.85) -> dict:
     coeff = fft2d(a - a.mean(0), b).reshape(p, p, -1)
     energy = coeff.square()
     total = energy.sum((0, 1))
-    fractions = []
-    for k in range(1, p // 2 + 1):
-        sl = slice(2 * k - 1, 2 * k + 1)
-        power = energy[sl, sl].sum((0, 1)) + energy[0, sl].sum(0) + energy[sl, 0].sum(0)
-        fractions.append(power / total.clamp_min(1e-30))
-    scores = torch.stack(fractions)
+    scores = frequency_power(energy) / total.clamp_min(1e-30)
     best, idx = scores.max(0)
     raw = torch.where(total > 0, idx + 1, -1)
     return dict(
@@ -133,7 +137,7 @@ def projections(
         result[label + "_loss"], result[label + "_acc"] = scores(z[mask], y[mask])
         suffix = "" if label == "all" else "_" + label
         result["trig_loss" + suffix], result["trig_acc" + suffix] = scores(trig[mask], y[mask])
-    result["ratio"] = result["test_loss"] / result["trig_loss"] if result["trig_loss"] else None
+    result["ratio"] = result["test_loss"] / result["trig_loss_test"] if result["trig_loss_test"] else None
     return result
 
 
@@ -291,6 +295,8 @@ def trajectory(
         analyze_run(r, keys, layer=layer, details=False, plot=False, all_frequencies=all_frequencies)
         for r in runs
     ]
+    if not rows:
+        raise ValueError("Provide at least one run")
     if plot:
         from .plots import progress
 
@@ -362,3 +368,386 @@ def save_analysis(result: dict | list, path: str | Path) -> None:
 def load_analysis(path: str | Path) -> dict | list:
     """Read metrics without constructing a model."""
     return torch.load(path, weights_only=True, map_location="cpu")
+
+
+def first_step(rows, key, threshold=0.1, *, above=False):
+    for row in rows:
+        reached = row[key] >= threshold if above else row[key] <= threshold
+        if reached:
+            return row["step"]
+    return None
+
+
+def lock_step(steps, overlaps):
+    start = None
+    for step, overlap in reversed(list(zip(steps, overlaps, strict=True))):
+        if overlap != 1:
+            break
+        start = step
+    return start
+
+
+def freq_energy_map(fourier_logits):
+    energy = fourier_logits.double().square()
+    energy[0, 0] = 0
+    total = float(energy.sum())
+    return {
+        k: power / total if total > 1e-30 else 0.0
+        for k, power in enumerate(frequency_power(energy).tolist(), 1)
+    }
+
+
+def lab_frequencies(result):
+    """Select post-hoc addition frequencies consistently for all LAB conditions."""
+    freq = result["neuron_freqs"]
+    clean = sorted(freq[freq > 0].unique().tolist())
+    energy = freq_energy_map(result["fourier_logits"])
+    strong = [k for k, share in energy.items() if share >= 0.02]
+    if clean:
+        keys, source = clean, "neurons>=0.85"
+    elif strong:
+        keys, source = strong, "logits>=2%"
+    else:
+        keys, source = sorted(sorted(energy, key=energy.get, reverse=True)[:4]), "top4_logits"
+    return dict(eval_freqs=keys, freq_source=source, K_clean=len(clean), K_logit=len(strong),
+                eta_eval=sum(energy[k] for k in keys))
+
+
+def _sample_interval(rows):
+    gaps = {b["step"] - a["step"] for a, b in zip(rows, rows[1:])}
+    if not gaps:
+        return None
+    return gaps.pop() if len(gaps) == 1 else "irregular"
+
+
+def lab_metrics(history, curve=None):
+    """Use history for standard scores and matched p-class snapshots for spectral gaps."""
+    train = first_step(history, "train_loss", 1e-3)
+    test = first_step(history, "test_loss", 0.1)
+    start = stable = None
+    exits = 0
+    for row in history:
+        if row["test_loss"] <= 0.1:
+            if start is None:
+                start = row["step"]
+            if stable is None and row["step"] - start >= 1000:
+                stable = start
+        else:
+            if start is not None and row["test_loss"] > 0.1:
+                exits += 1
+            start = None
+    last = history[-1]
+    result = dict(
+        T_train=train, T_test=test, T_stable=stable,
+        test_minus_train=test-train if None not in (train, test) else None,
+        T_train_acc95=first_step(history, "train_acc", 0.95, above=True),
+        T_acc95=first_step(history, "test_acc", 0.95, above=True),
+        N_exits=exits if test is not None else None,
+        max_loss_after_test=max((r["test_loss"] for r in history
+                                 if test is not None and r["step"] > test), default=None),
+        final_train_acc=last["train_acc"], final_test_acc=last["test_acc"],
+        final_train_loss=last["train_loss"], final_test_loss=last["test_loss"],
+        history_every=_sample_interval(history),
+    )
+    if curve is not None:
+        sampled = curve if len(curve) > 1 else []
+        t = first_step(sampled, "test_loss", 0.1)
+        restricted = first_step(sampled, "trig_loss_test", 0.1)
+        low = min((r["excluded_loss_2D_full"] for r in sampled if 500 <= r["step"] <= 2000),
+                  default=None)
+        late = [r for r in sampled if r["step"] >= 2000]
+
+        def ratio(rows):
+            if low is None or low <= 0 or not rows:
+                return None
+            return max(r["excluded_loss_2D_full"] for r in rows) / low
+
+        result.update(
+            T_test_ckpt=t, T_R=restricted,
+            Delta_T=t-restricted if None not in (t, restricted) else None,
+            Excl_ratio_prereg=ratio([r for r in late if r["step"] <= 12000]),
+            Excl_ratio_global=ratio(late), checkpoint_every=_sample_interval(sampled),
+        )
+    return result
+
+
+def count_for_energy(energies, target=0.85):
+    values = energies.double().flatten().sort(descending=True).values
+    total = energies.double().sum()
+    if total <= 1e-30:
+        return 0
+    return min(len(values), int((values.cumsum(0) / total < target).sum()) + 1)
+
+
+def top_freqs_energy(vec, thresh=0.02):
+    total = float(vec.sum())
+    if total <= 1e-30:
+        return []
+    return [k for k, v in enumerate((vec / total).tolist(), 1) if v >= thresh]
+
+
+def _spectrum(weights, b):
+    coeff = (b @ weights)[1:]
+    # For even p the Nyquist cosine has no sine partner.
+    if len(b) % 2 == 0:
+        coeff = F.pad(coeff, (0, 0, 0, 1))
+    return coeff.reshape(len(b) // 2, 2, -1).square().sum((1, 2))
+
+
+@torch.no_grad()
+def readout_energy(model, b, layer=-1):
+    w_u = model.unembed.W_U[:, :len(b)].cpu().double()
+    w_out = model.blocks[layer].mlp.W_out.cpu().double()
+    return _spectrum(w_u.T @ w_out, b)
+
+
+def _pair_energy(z, b):
+    p = len(b)
+    f_map = fft2d(z - z.mean(0), b).norm(dim=1).reshape(p, p)
+    energy = f_map.square()
+    energy[0, 0] = 0
+    slices = [slice(0, 1)] + [slice(2*k-1, 2*k+1) for k in range(1, p//2 + 1)]
+    pairs = torch.stack([torch.stack([energy[a, c].sum() for c in slices]) for a in slices])
+    return f_map, pairs
+
+
+@torch.no_grad()
+def analyze_model(model, tokens, targets, train_mask, *, layerwise=False):
+    """Analyze the final spectrum and attention, or the logit lens at every block."""
+    p = int(tokens[0, -1])
+    b = basis(p)
+    device = model.unembed.W_U.device
+    train_mask, targets = train_mask.cpu(), targets.cpu()
+    blocks = [f"blocks.{i}" for i in range(len(model.blocks))]
+    attention = "blocks.0.attn.hook_attn"
+    names = blocks if layerwise else [attention]
+    chunks = [[] for _ in names]
+    attns = []
+    with evaluating(model), capture(model, *names) as cache:
+        for xc in tokens.split(1024):
+            direct = model(xc.to(device))[:, -1, :p]
+            if layerwise:
+                for outputs, name in zip(chunks, names):
+                    outputs.append(model.readout(cache[name])[:, -1, :p].cpu())
+                torch.testing.assert_close(chunks[-1][-1], direct.cpu(), atol=1e-3, rtol=0)
+            else:
+                chunks[0].append(direct.cpu())
+                attns.append(cache[attention][:, :, -1, :].cpu().clone())
+
+    lens, wl = [], []
+    for i, outputs in enumerate(chunks):
+        z = torch.cat(outputs).double()
+        f_map, pairs = _pair_energy(z, b)
+        total = pairs.sum().clamp_min(1e-30)
+        diag = pairs.diag()[1:]
+        axis_a, axis_b = pairs[1:, 0], pairs[0, 1:]
+        wl_f = readout_energy(model, b, i if layerwise else -1)
+        k_pairs = count_for_energy(pairs)
+        if layerwise:
+            loss, acc = scores(z[~train_mask], targets[~train_mask])
+            lens.append(dict(
+                layer=i, test_loss=loss, test_acc=acc, pair_E=pairs,
+                diag_only_pct=float(diag.sum() / total) * 100,
+                axes_only_pct=float((axis_a.sum() + axis_b.sum()) / total) * 100,
+                K_2d_85=k_pairs, diag_freqs=(torch.where(diag / total >= 0.02)[0] + 1).tolist(),
+            ))
+            wl.append(dict(
+                layer=i, energy_vec=wl_f, total_norm=float(wl_f.sum().sqrt()),
+                K_WL_85=count_for_energy(wl_f), top_freqs=top_freqs_energy(wl_f, 0.03),
+            ))
+    if layerwise:
+        return {"lens": lens, "wl": wl}
+
+    we_f = _spectrum(model.embed.W_E[:, :p].cpu().double().T, b)
+    attention_mean = torch.cat(attns).double().mean((0, 1))
+    order = pairs.flatten().argsort(descending=True).tolist()
+    coords = [divmod(idx, len(pairs)) for idx in order[:k_pairs]]
+    return {
+        "pair_E": pairs, "f_map": f_map, "we_f": we_f, "wl_f": wl_f,
+        "diag_only_share": float(diag.sum() / total),
+        "diag_plus_axes_share": float((diag + axis_a + axis_b).sum() / total),
+        "axis_a_share": float(axis_a.sum() / total), "axis_b_share": float(axis_b.sum() / total),
+        "K_2d_pairs_85": k_pairs,
+        "K_uniq_a_85": len({a for a, _ in coords if a}),
+        "K_uniq_b_85": len({c for _, c in coords if c}),
+        "K_WE_85": count_for_energy(we_f), "K_WL_85": count_for_energy(wl_f),
+        "attn_to_a": float(attention_mean[0]), "attn_to_b": float(attention_mean[1]),
+        "attn_to_eq": float(attention_mean[2]),
+        "top5_pairs_(ka,kb,%)": [
+            (*divmod(idx, len(pairs)), round(float(pairs.flatten()[idx] / total * 100), 1))
+            for idx in order[:5]
+        ],
+    }
+
+
+@torch.no_grad()
+def logit_lens_rows(folder, tokens, targets, device):
+    rows = []
+    p = int(tokens[0, -1])
+    files = sorted(Path(folder).glob("step_*.pt"))
+    if not files:
+        raise FileNotFoundError("No step_*.pt snapshots")
+    reference = None
+    for path in files:
+        snap = load(path, device=device)
+        if reference is None:
+            reference = snap
+        else:
+            check_run(reference, snap.run_id, snap.config)
+        row = {"step": snap.step}
+        model = snap.model
+        names = [f"blocks.{i}" for i in range(len(model.blocks))]
+        chunks = [[] for _ in names]
+        with capture(model, *names) as cache:
+            for x in tokens.split(1024):
+                model(x.to(model.unembed.W_U.device))
+                for name, outputs in zip(names, chunks):
+                    outputs.append(model.readout(cache[name][:, -1])[:, :p].cpu())
+        for i, outputs in enumerate(chunks):
+            loss, acc = scores(torch.cat(outputs).double(), targets.cpu())
+            row[f"L{i}_test_loss"] = loss
+            row[f"L{i}_test_acc"] = acc
+        rows.append(row)
+    return rows
+
+
+def cached_rows(folder, cache):
+    """Reuse rows only while the snapshot set and modification times still match."""
+    folder, cache = Path(folder), Path(cache)
+    files = sorted(folder.glob("step_*.pt"))
+    if not files:
+        raise FileNotFoundError(f"No step_*.pt snapshots in {folder}")
+    if not cache.exists():
+        return None
+    timestamp = cache.stat().st_mtime_ns
+    if any(path.stat().st_mtime_ns > timestamp for path in files):
+        return None
+    rows = load_analysis(cache)
+    if [row["step"] for row in rows] == [int(f.stem[5:]) for f in files]:
+        return rows
+    return None
+
+
+def cached_trajectory(folder, cache, keys, device, *, baseline=None):
+    """Use standard checkpoints or supply the baseline for compact minibatch weights."""
+    folder, cache = Path(folder), Path(cache)
+    keys = sorted(set(keys))
+    rows = cached_rows(folder, cache)
+    source = (str(folder.resolve()), str(Path(baseline).resolve()) if baseline is not None else None)
+    if rows and rows[0].get("snapshot_source") == source and all(row["key_freqs"] == keys for row in rows):
+        return rows
+
+    def snapshots():
+        run = load(initial_snapshot(baseline), device=device)
+        for path in sorted(folder.glob("step_*.pt")):
+            ckpt = torch.load(path, map_location="cpu", weights_only=True)
+            run.model.load_state_dict(ckpt["state_dict"])
+            run.step = ckpt["step"]
+            yield run
+
+    if baseline is None:
+        rows = checkpoints(folder, keys=keys, device=device, plot=False, all_frequencies=False)
+    else:
+        rows = trajectory(snapshots(), keys, plot=False, all_frequencies=False)
+    rows[0]["snapshot_source"] = source
+    save_analysis(rows, cache)
+    return rows
+
+
+def _pair_spectrum(logits):
+    """Group conjugate signs into the same (|ka|, |kb|) bins as _pair_energy."""
+    p = logits.size(-1)
+    z = logits.cpu().double().reshape(p, p, p)
+    coeff = torch.fft.fft2(z - z.mean((0, 1)), dim=(0, 1), norm="ortho")
+    coeff[0, 0] = 0
+    k = torch.arange(p)
+    k = torch.minimum(k, p - k)
+    n = p // 2 + 1
+    bins = k[:, None] * n + k
+    energy = torch.zeros(n * n, dtype=torch.double)
+    energy.scatter_add_(0, bins.flatten(), coeff.abs().square().sum(-1).flatten())
+    return coeff, bins, energy
+
+
+@torch.no_grad()
+def polynomial_trajectory(run, data, folder, *, show_progress=True):
+    """Post-hoc projection on final 2D frequency pairs, without assuming addition."""
+    from copy import deepcopy
+    from tqdm.auto import tqdm
+
+    if run.config["params"]["operation"] != "asym_poly":
+        raise ValueError("Expected an asymmetric polynomial run")
+    tokens, targets, train = data
+    targets, train = targets.cpu(), train.cpu()
+    folder = Path(folder)
+    files = sorted(folder.glob("step_*.pt"), key=lambda f: int(f.stem[5:]))
+    if not files or int(files[-1].stem[5:]) != run.step:
+        raise FileNotFoundError(f"Missing final polynomial snapshot in {folder}")
+    cache = folder / "poly_spectrum_85_v1.pt"
+    rows = cached_rows(folder, cache)
+    if rows and rows[0].get("run_id") == run.run_id:
+        return rows
+
+    model = deepcopy(run.model).eval()
+    device = next(model.parameters()).device
+    p = run.config["params"]["p"]
+    rows = []
+    # Start with the final snapshot so the same frequency mask applies at every step.
+    for path in tqdm(reversed(files), total=len(files), desc="Спектр", disable=not show_progress):
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        model.load_state_dict(ckpt["state_dict"])
+        z = torch.cat([model(x.to(device))[:, -1, :p].cpu() for x in tokens.split(512)]).double()
+        coeff, bins, energy = _pair_spectrum(z)
+        k85 = count_for_energy(energy)
+        if not rows:
+            selected = torch.zeros_like(energy, dtype=torch.bool)
+            selected[energy.argsort(descending=True)[:k85]] = True
+            mask = selected[bins].unsqueeze(-1)
+        coeff.mul_(mask)
+        part = torch.fft.ifft2(coeff, dim=(0, 1), norm="ortho").real.reshape_as(z)
+        restricted = part + z.mean(0)
+        excluded = z - part
+        rows.append(dict(
+            step=ckpt["step"], run_id=run.run_id, K_2d_85=k85,
+            eta_final=float(energy[selected].sum() / energy.sum().clamp_min(1e-30)),
+            train_loss=scores(z[train], targets[train])[0],
+            test_loss=scores(z[~train], targets[~train])[0],
+            restricted_loss_test=scores(restricted[~train], targets[~train])[0],
+            excluded_loss_train=scores(excluded[train], targets[train])[0],
+        ))
+    rows.reverse()
+    save_analysis(rows, cache)
+    return rows
+
+
+@torch.no_grad()
+def wd_spectrum(result):
+    """Diagnose the final addition model. Never pool test pairs in the class-axis filter."""
+    p = len(result["basis"])
+    power = _spectrum(result["W_L"].cpu().double(), result["basis"])
+    share = power / power.sum().clamp_min(1e-30)
+    k = min(4, len(share))
+    top = share.topk(k).indices
+    neurons = result["neuron_freqs"]
+    clean = sorted(neurons[neurons > 0].unique().tolist())
+    # Filter each held-out example over answer classes c only. DC cannot change argmax.
+    test = ~result["train_mask"]
+    z = result["logits"][test].double()
+    y = result["labels"][test]
+    b = result["basis"]
+    coeff = z @ b.T
+
+    def accuracy(ids):
+        rows = (2*ids[:, None] + torch.tensor([1, 2])).flatten()
+        pred = (coeff[:, rows[rows<p]] @ b[rows[rows<p]]).argmax(-1)
+        return float((pred == y).double().mean())
+
+    gen = torch.Generator().manual_seed(42017)
+    controls = torch.tensor([accuracy(torch.randperm(len(share), generator=gen)[:k])
+                             for _ in range(32)], dtype=torch.double)
+    return dict(clean_freqs=clean, clean_neurons=int((neurons > 0).sum()),
+                top4_freqs=(top+1).tolist(), top4_share=float(share[top].sum()),
+                readout_shares=share.tolist(), class_full_acc=scores(z,y)[1],
+                class_top4_acc=accuracy(top), class_random_acc=float(controls.mean()),
+                class_random_sd=float(controls.std()), class_clean_acc=(
+                    accuracy(torch.tensor(clean)-1) if clean else None))

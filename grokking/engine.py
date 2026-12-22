@@ -1,5 +1,6 @@
 """One update = one step. All reported metrics refer to the indicated weights."""
 
+import math
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -10,6 +11,7 @@ from uuid import uuid4
 import numpy as np
 import torch
 from torch import Tensor, nn
+from tqdm.auto import tqdm
 from torch.nn import functional as F
 
 from . import tasks
@@ -218,6 +220,37 @@ def _check_output(run: Run, folder: Path) -> None:
         raise FileExistsError("Later snapshots exist; resume to a new folder")
 
 
+@torch.no_grad()
+def gradient_norm(model: nn.Module) -> float:
+    """Global L2 norm of existing gradients. Never rescale the gradients."""
+    norms = [p.grad.norm() for p in model.parameters() if p.grad is not None]
+    return float(torch.stack(norms).norm()) if norms else 0.0
+
+
+def linear_warmup_lr(lr: float, step: int, warmup: int, *, cosine_steps=None, min_lr=None) -> float:
+    """One-based update schedule. The cosine horizon includes the warmup."""
+    if warmup and step <= warmup:
+        return lr * (step / warmup)
+    if cosine_steps is None:
+        return lr
+    if step >= cosine_steps:
+        return min_lr
+    progress = (step - warmup) / (cosine_steps - warmup)
+    return min_lr + (lr - min_lr) * (1 + math.cos(math.pi * progress)) / 2
+
+
+def training_progress(run: Run, final: int, enabled: bool):
+    cfg = run.config
+    task = cfg["params"].get("operation", cfg["task"])
+    label = f"{task} · seed={cfg['random_state']}"
+    if cfg["task"] == "modular":
+        label += f" · {cfg['network']['activation']} · warmup={cfg['warmup']}"
+        if cfg.get("batch_size"):
+            label += f" · B={cfg['batch_size']}"
+    return tqdm(total=final, initial=run.step, desc=label, unit="step",
+                disable=not enabled or run.step == final, mininterval=0.5)
+
+
 def fit(
     run: Run,
     data: Data,
@@ -230,6 +263,8 @@ def fit(
     metrics: dict | None = None,
     callback: Callable | None = None,
     stop_loss: float | None = None,
+    show_progress: bool = True,
+    track_grad_norm: bool = False,
 ) -> Run:
     """Train in place. callback(run,row) runs after evaluation, including step zero."""
     from .plots import training
@@ -259,47 +294,66 @@ def fit(
     final = run.step + steps
     hook = "blocks.0.attn.hook_attn"
     trace = c["task"] == "skip" and isinstance(model, Transformer)
-    while True:
-        with isolated(stream(c["random_state"], "stream", run.step), device):
-            batch = data.batch(run.step, c["random_state"])
-        report = run.step % every == 0 or run.step == final or not run.history
-        model.eval()
-        run.optimizer = opt.state_dict()
-        if report and (not run.history or run.history[-1]["step"] != run.step):
-            with isolated(stream(c["random_state"], "metrics", run.step), device):
-                row = {"step": run.step}
-                for split, b in [("train", batch), ("test", data.test)]:
-                    scores = evaluate(model, b, c, metrics or {})
-                    row.update({f"{split}_{k}": v for k, v in scores.items()})
-            run.history.append(row)
-            if callback:
-                with isolated(stream(c["random_state"], "callback", run.step), device):
-                    callback(run, row)
-        finished = run.step == final or (
-            report and stop_loss is not None and run.history[-1]["test_loss"] < stop_loss
-        )
-        if checkpoint_every and (run.step % checkpoint_every == 0 or finished):
-            run.save(Path(output) / f"step_{run.step:08}.pt", weights_only=True)
-            # Keep a rolling full checkpoint without repeating history in every snapshot.
-            run.save(Path(output) / "run.pt")
-        if finished:
-            break
-        model.train()
-        opt.zero_grad(set_to_none=True)
-        with isolated(stream(c["random_state"], "update", run.step), device):
-            with capture(
-                model, hook, gradients=True
-            ) if trace and report else nullcontext() as cache:
-                _, y, loss = predictions(model, batch, c["high_precision"])
-                loss.mean().backward()
-                if cache is not None:
-                    g = cache[hook + "_grad"][:, 0, -1].cpu()
-                    marked = g[torch.arange(len(g)), batch.tokens.argmax(1)]
-                    run.history[-1]["attention_grad"] = grouped(marked, y, c["params"]["classes"])
-        warmup = c["warmup"]
-        opt.param_groups[0]["lr"] = c["lr"] * (min((run.step + 1) / warmup, 1) if warmup else 1)
-        opt.step()
-        run.step += 1
+    max_norm = c.get("max_grad_norm")
+    last_grad_norm = None
+    with training_progress(run, final, show_progress) as bar:
+        while True:
+            with isolated(stream(c["random_state"], "stream", run.step), device):
+                batch = data.batch(run.step, c["random_state"])
+            report = run.step % every == 0 or run.step == final or not run.history
+            model.eval()
+            run.optimizer = opt.state_dict()
+            if report and (not run.history or run.history[-1]["step"] != run.step):
+                with isolated(stream(c["random_state"], "metrics", run.step), device):
+                    row = {"step": run.step}
+                    for split, b in [("train", batch), ("test", data.test)]:
+                        scores = evaluate(model, b, c, metrics or {})
+                        row.update({f"{split}_{k}": v for k, v in scores.items()})
+                if track_grad_norm or max_norm is not None:
+                    row["grad_norm"] = last_grad_norm
+                row["lr"] = opt.param_groups[0]["lr"] if run.step or not c["warmup"] else 0.0
+                run.history.append(row)
+                bar.set_postfix(train=row["train_loss"], test=row["test_loss"],
+                                lr=f"{row['lr']:.2e}", refresh=False)
+                if callback:
+                    with isolated(stream(c["random_state"], "callback", run.step), device):
+                        callback(run, row)
+            finished = run.step == final or (
+                report and stop_loss is not None and run.history[-1]["test_loss"] < stop_loss
+            )
+            if checkpoint_every and (run.step % checkpoint_every == 0 or finished):
+                run.save(Path(output) / f"step_{run.step:08}.pt", weights_only=True)
+                # Keep a rolling full checkpoint without repeating history in every snapshot.
+                run.save(Path(output) / "run.pt")
+            if finished:
+                break
+            model.train()
+            opt.zero_grad(set_to_none=True)
+            with isolated(stream(c["random_state"], "update", run.step), device):
+                with capture(
+                    model, hook, gradients=True
+                ) if trace and report else nullcontext() as cache:
+                    _, y, loss = predictions(model, batch, c["high_precision"])
+                    loss.mean().backward()
+                    if cache is not None:
+                        g = cache[hook + "_grad"][:, 0, -1].cpu()
+                        marked = g[torch.arange(len(g)), batch.tokens.argmax(1)]
+                        run.history[-1]["attention_grad"] = grouped(marked, y, c["params"]["classes"])
+            sample_norm = (run.step + 1) % every == 0 or run.step + 1 == final
+            if max_norm is not None:
+                # Clip every update. PyTorch returns the global norm before clipping.
+                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm, error_if_nonfinite=True)
+                if sample_norm:
+                    last_grad_norm = norm.item()
+            elif track_grad_norm and sample_norm:
+                last_grad_norm = gradient_norm(model)
+            opt.param_groups[0]["lr"] = linear_warmup_lr(
+                c["lr"], run.step + 1, c["warmup"],
+                cosine_steps=c.get("cosine_steps"), min_lr=c.get("min_lr"),
+            )
+            opt.step()
+            run.step += 1
+            bar.update(1)
     if output and not checkpoint_every:
         run.save(Path(output) / "run.pt")
     if plot:
@@ -323,3 +377,19 @@ def resume(
     if run.config.get("custom_data") and data is None:
         raise ValueError("Supply the original custom data to resume")
     return fit(run, data or make_data(**run.config["data"]), steps, **options)
+
+
+def is_finite_run(run):
+    if not run.history:
+        return False
+    last = run.history[-1]
+    return all(math.isfinite(last[k]) for k in ("train_loss", "test_loss")) and all(
+        torch.isfinite(w).all().item() for w in run.model.parameters()
+    )
+
+
+def initial_snapshot(folder):
+    for path in sorted(Path(folder).glob("step_*.pt")):
+        if int(path.stem.removeprefix("step_")) == 0:
+            return path
+    raise FileNotFoundError(f"No step zero snapshot in {folder}")

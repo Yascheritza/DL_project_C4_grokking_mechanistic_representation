@@ -48,7 +48,7 @@ class MLP(nn.Module):
         self.b_in = nn.Parameter(torch.zeros(hidden))
         self.W_out = weight(width, hidden, scale=width)
         self.b_out = nn.Parameter(torch.zeros(width))
-        self.activation = {"relu": F.relu, "gelu": F.gelu}[activation.lower()]
+        self.activation = {"relu": F.relu, "gelu": F.gelu, "square": torch.square}[activation.lower()]
         self.hook_pre, self.hook_post = nn.Identity(), nn.Identity()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -128,6 +128,9 @@ class Transformer(nn.Module):
         x = F.embedding(tokens, self.embed.W_E.T) + self.pos_embed.W_pos[: tokens.size(1)]
         for block in self.blocks:
             x = block(x)
+        return self.readout(x)
+
+    def readout(self, x: Tensor) -> Tensor:
         return x @ self.unembed.W_U
 
 

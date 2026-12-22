@@ -1,0 +1,33 @@
+{
+  "base": {
+    "p": 31,
+    "width": 32,
+    "heads": 4,
+    "layers": 1,
+    "activation": "relu",
+    "norm": false,
+    "operation": "add",
+    "fraction": 0.3,
+    "steps": 6000,
+    "every": 100,
+    "checkpoint_every": 500,
+    "lr": 0.001,
+    "beta2": 0.98,
+    "weight_decay": 1.0,
+    "warmup": 10,
+    "high_precision": true
+  },
+  "5": {
+    "seeds": [
+      42,
+      100
+    ],
+    "depths": [
+      1
+    ],
+    "decay": [
+      0.0,
+      1.0
+    ]
+  }
+}

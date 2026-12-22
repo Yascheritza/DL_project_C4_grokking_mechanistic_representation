@@ -1,5 +1,9 @@
-torch>=2.6
-numpy>=1.26
-plotly>=5.20
-jupyterlab>=4
-ipykernel>=6
+torch==2.15.0
+numpy==2.5.4
+plotly==7.1.0
+jupyterlab==4.6.6
+ipykernel==7.4.0
+pandas==3.1.1
+tqdm==4.70.1
+matplotlib==3.11.2
+reportlab==4.4.9

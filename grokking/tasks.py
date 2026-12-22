@@ -32,6 +32,8 @@ def modular(p: int, operation: str, random_state: int, fraction: float) -> tuple
         z = torch.randint(
             p, x.shape, generator=Generator().manual_seed(stream(random_state, "labels"))
         )
+    elif operation == "asym_poly":
+        z = (x * x + x * y + y) % p
     else:
         z = {"add": x + y, "subtract": x - y, "x2xyy2": x * x + x * y + y * y}[operation] % p
     order = list(range(len(x)))

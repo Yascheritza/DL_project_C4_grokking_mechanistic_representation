@@ -5,3 +5,13 @@ __pycache__/
 .ruff_cache/
 large_files/
 .DS_Store
+
+# Local experiments and report intermediates
+report/generated/
+report/results/incoming/
+report/results/archive/
+report/results/current/*
+!report/results/current/table_*.csv
+report/C4_filled.md
+.pytest_cache/
+*.pyc
